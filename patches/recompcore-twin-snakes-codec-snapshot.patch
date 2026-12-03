@@ -1,0 +1,300 @@
+diff --git a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Run.cpp b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Run.cpp
+--- a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Run.cpp
++++ b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Run.cpp
+@@ -12,6 +12,9 @@
+ #include "Core/Config/ConfigManager.h"
+ #include "Core/HW/SystemTimers.h"
+ 
++#include "VideoCommon/AsyncRequests.h"
++#include "VideoCommon/TextureCacheBase.h"
++
+ #include <cstdio>
+ #include <cstdlib>
+ #include <memory>
+@@ -57,6 +60,8 @@
+   auto& memory = m_system.GetMemory();
+   const CPU::State* state_ptr = m_system.GetCPU().GetStatePtr();
+   FilePtr dispatch_trace = OpenDispatchTrace();
++  const auto& game = SConfig::GetInstance();
++  const bool twin_snakes = game.GetGameID() == "GGSEA4" && game.GetRevision() == 0;
+ 
+   m_guest.ram = memory.GetRAM();
+   m_guest.ram_size = memory.GetRamSizeReal();
+@@ -131,6 +136,24 @@
+ 
+           if (m_collect_dispatch_samples && (m_native_dispatches & 4095u) == 0)
+             ++m_dispatch_samples[m_guest.pc];
++          // XfbToTexture has returned and DCFlushRange has published its RGB565 output.
++          if (m_guest.pc == 0x8004c948 && twin_snakes)
++          {
++            const u32 mode = memory.Read_U32(0x20bd50) & 0x3fffffff;
++            const u32 xfb = memory.Read_U32(0x20d448) & 0x3fffffff;
++            const u32 texture = m_guest.gpr[30] & 0x3fffffff;
++            const bool black = memory.Read_U32(0x20e568) != 0;
++            if (mode && mode + 10 <= memory.GetRamSizeReal())
++            {
++              const u32 width = memory.Read_U16(mode + 4);
++              const u32 height = memory.Read_U16(mode + 6);
++              const u32 xfb_height = memory.Read_U16(mode + 8);
++              AsyncRequests::GetInstance()->PushBlockingEvent([=] {
++                if (g_texture_cache)
++                  g_texture_cache->CaptureTwinSnakesCodec(xfb, texture, width, height, xfb_height, black);
++              });
++            }
++          }
+           const u32 runtime_dispatch_address = m_guest.pc;
+           u32 linked_dispatch_address = runtime_dispatch_address;
+           if (m_has_rel_modules)
+diff --git a/Source/Core/VideoCommon/TextureCacheBase.cpp b/Source/Core/VideoCommon/TextureCacheBase.cpp
+--- a/Source/Core/VideoCommon/TextureCacheBase.cpp
++++ b/Source/Core/VideoCommon/TextureCacheBase.cpp
+@@ -135,6 +135,7 @@
+ void TextureCacheBase::Invalidate()
+ {
+   FlushEFBCopies();
++  m_codec_snapshot.reset();
+   TMEM::InvalidateAll();
+ 
+   for (auto& bind : m_bound_textures)
+@@ -1074,7 +1075,8 @@
+     const RcTcacheEntry& tentry = m_bound_textures[i];
+     if (used_textures[i] && tentry)
+     {
+-      g_gfx->SetTexture(i, tentry->texture.get());
++      const auto& image = i == 0 && IsCodecBackground() ? m_codec_snapshot : tentry;
++      g_gfx->SetTexture(i, image->texture.get());
+       pixel_shader_manager.SetTexDims(i, tentry->native_width, tentry->native_height);
+ 
+       auto& state = samplers[i];
+@@ -2513,6 +2515,46 @@
+   }
+ }
+ 
++bool TextureCacheBase::IsCodecBackground() const
++{
++  const auto& entry = m_bound_textures[0];
++  return m_codec_snapshot && entry && (bpmem.tex.GetUnit(0).texImage3.image_base << 5) == m_codec_snapshot->addr &&
++         entry->hash == m_codec_snapshot->hash && entry->format == TextureFormat::RGB565 &&
++         entry->native_width == m_codec_snapshot->native_width &&
++         entry->native_height == m_codec_snapshot->native_height;
++}
++
++void TextureCacheBase::CaptureTwinSnakesCodec(u32 xfb, u32 address, u32 width, u32 height,
++                                             u32 xfb_height, bool black)
++{
++  m_codec_snapshot.reset();
++  if (black || !address || !width || width > 1024 || !height || height > 1024 || !xfb_height || xfb_height > 1024)
++    return;
++
++  const u32 size = TexDecoder_GetTextureSizeInBytes(width, height, TextureFormat::RGB565);
++  const auto* data = Core::System::GetInstance().GetMemory().GetPointerForRange(address, size);
++  if (!data)
++    return;
++
++  MathUtil::Rectangle<int> source_rect;
++  const auto source = GetXFBTexture(xfb, width, xfb_height, width * 2, &source_rect);
++  if (!source || !source_rect.GetWidth() || !source_rect.GetHeight())
++    return;
++
++  const TextureConfig config((source_rect.GetWidth() + 1) / 2, (source_rect.GetHeight() + 1) / 2,
++                             1, 1, 1, AbstractTextureFormat::RGBA8, AbstractTextureFlag_RenderTarget,
++                             AbstractTextureType::Texture_2DArray);
++  auto entry = AllocateCacheEntry(config);
++  if (!entry)
++    return;
++  g_gfx->ScaleTexture(entry->framebuffer.get(), config.GetRect(), source->texture.get(), source_rect);
++  entry->texture->FinishedRendering();
++  entry->addr = address;
++  entry->SetDimensions(width, height, 1);
++  entry->hash = Common::GetHash64(data, size, g_ActiveConfig.iSafeTextureCache_ColorSamples);
++  m_codec_snapshot = std::move(entry);
++}
++
+ void TextureCacheBase::FlushEFBCopies()
+ {
+   if (m_pending_efb_copies.empty())
+diff --git a/Source/Core/VideoCommon/TextureCacheBase.h b/Source/Core/VideoCommon/TextureCacheBase.h
+--- a/Source/Core/VideoCommon/TextureCacheBase.h
++++ b/Source/Core/VideoCommon/TextureCacheBase.h
+@@ -294,6 +294,9 @@
+ 
+   void ScaleTextureCacheEntryTo(RcTcacheEntry& entry, u32 new_width, u32 new_height);
+ 
++  bool IsCodecBackground() const;
++  void CaptureTwinSnakesCodec(u32 xfb, u32 address, u32 width, u32 height, u32 xfb_height, bool black);
++
+   // Flushes all pending EFB copies to emulated RAM.
+   void FlushEFBCopies();
+ 
+@@ -421,6 +424,7 @@
+   // m_bound_textures are actually active in the current draw
+   // It's valid for textures to be in here after they've been invalidated
+   std::array<RcTcacheEntry, 8> m_bound_textures{};
++  RcTcacheEntry m_codec_snapshot;
+ 
+   TexPool m_texture_pool;
+   u64 m_last_entry_id = 0;
+diff --git a/Source/Core/VideoCommon/VertexManagerBase.cpp b/Source/Core/VideoCommon/VertexManagerBase.cpp
+--- a/Source/Core/VideoCommon/VertexManagerBase.cpp
++++ b/Source/Core/VideoCommon/VertexManagerBase.cpp
+@@ -596,7 +596,18 @@
+       }
+     }
+   }
+-  vertex_shader_manager.SetConstants(texture_names, xf_state_manager);
++  const bool codec_background = !m_cull_all && used_textures[0] && g_texture_cache->IsCodecBackground();
++  const float aspect_x = g_ActiveConfig.fAspectRatioHackW;
++  const float aspect_y = g_ActiveConfig.fAspectRatioHackH;
++  if (codec_background)
++  {
++    m_twin_snakes_codec_frame = true;
++    if (aspect_x != 1.0f || aspect_y != 1.0f)
++      RecenterTwinSnakesCodecCrop(aspect_x, aspect_y);
++  }
++  const bool codec_ui = m_twin_snakes_codec_frame && !codec_background &&
++                        (aspect_x != 1.0f || aspect_y != 1.0f) && !IsTwinSnakesCodecOverlay();
++  vertex_shader_manager.SetConstants(texture_names, xf_state_manager, codec_ui);
+   if (!bpmem.genMode.zfreeze)
+   {
+     // Must be done after VertexShaderManager::SetConstants()
+@@ -692,6 +703,52 @@
+   p.Do(VertexLoaderManager::binormal_cache);
+ }
+ 
++bool VertexManagerBase::IsTwinSnakesCodecOverlay() const
++{
++  const auto& layout = VertexLoaderManager::GetCurrentVertexFormat()->GetVertexDeclaration();
++  const auto& color = layout.colors[0];
++  const u32 count = m_index_generator.GetNumVerts();
++  if (count < 4 || !color.enable || color.components != 4 ||
++      color.type != ComponentFormat::UByte || layout.position.type != ComponentFormat::Float)
++    return false;
++
++  const u8* quad = m_cur_buffer_pointer - count * layout.stride;
++  const u8* rgba = quad + color.offset;
++  const auto* top_left = reinterpret_cast<const float*>(quad + layout.position.offset);
++  const auto* bottom_right = reinterpret_cast<const float*>(quad + 2 * layout.stride +
++                                                            layout.position.offset);
++  // The zoom pass uses a 512 x 384 quad in 1/16-pixel coordinates.
++  if (count == 4 && top_left[0] == 0 && top_left[1] == 0 &&
++      bottom_right[0] == 8192 && bottom_right[1] == 6144 &&
++      rgba[0] == 128 && rgba[1] == 128 && rgba[2] == 128)
++    return true;
++
++  return rgba[0] == 0 && rgba[1] == 16 && rgba[2] == 12 &&
++         top_left[0] < 0 && top_left[1] < 0 && bottom_right[0] > 8192 && bottom_right[1] > 7000;
++}
++
++void VertexManagerBase::RecenterTwinSnakesCodecCrop(float aspect_x, float aspect_y)
++{
++  const auto& layout = VertexLoaderManager::GetCurrentVertexFormat()->GetVertexDeclaration();
++  const auto& uv = layout.texcoords[0];
++  if (m_index_generator.GetNumVerts() != 4 || !uv.enable || uv.type != ComponentFormat::Float ||
++      uv.components < 2)
++    return;
++
++  // The game targets Snake in the original projection and zooms that area to fill the screen.
++  u8* quad = m_cur_buffer_pointer - 4 * layout.stride;
++  const auto* first = reinterpret_cast<const float*>(quad + uv.offset);
++  const auto* opposite = reinterpret_cast<const float*>(quad + 2 * layout.stride + uv.offset);
++  const float du = (1 - first[0] - opposite[0]) * 0.5f * (1 - aspect_x);
++  const float dv = (1 - first[1] - opposite[1]) * 0.5f * (1 - aspect_y);
++  for (int i = 0; i < 4; ++i)
++  {
++    auto* st = reinterpret_cast<float*>(quad + i * layout.stride + uv.offset);
++    st[0] += du;
++    st[1] += dv;
++  }
++}
++
+ void VertexManagerBase::CalculateZSlope(NativeVertexFormat* format)
+ {
+   float out[12];
+@@ -996,6 +1053,7 @@
+ 
+ void VertexManagerBase::OnEndFrame()
+ {
++  m_twin_snakes_codec_frame = false;
+   m_draw_counter = 0;
+   m_last_efb_copy_draw_counter = 0;
+   m_scheduled_command_buffer_kicks.clear();
+diff --git a/Source/Core/VideoCommon/VertexManagerBase.h b/Source/Core/VideoCommon/VertexManagerBase.h
+--- a/Source/Core/VideoCommon/VertexManagerBase.h
++++ b/Source/Core/VideoCommon/VertexManagerBase.h
+@@ -241,6 +241,9 @@
+   FlushStatistics m_flush_statistics = {};
+ 
+   // CPU access tracking
++  void RecenterTwinSnakesCodecCrop(float aspect_x, float aspect_y);
++  bool IsTwinSnakesCodecOverlay() const;
++  bool m_twin_snakes_codec_frame = false;
+   u32 m_draw_counter = 0;
+   u32 m_last_efb_copy_draw_counter = 0;
+   bool m_unflushed_efb_copy = false;
+diff --git a/Source/Core/VideoCommon/VertexShaderManager.cpp b/Source/Core/VideoCommon/VertexShaderManager.cpp
+--- a/Source/Core/VideoCommon/VertexShaderManager.cpp
++++ b/Source/Core/VideoCommon/VertexShaderManager.cpp
+@@ -29,7 +29,7 @@
+ void VertexShaderManager::Init()
+ {
+   // Initialize state tracking variables
+-  m_projection_graphics_mod_change = false;
++  m_projection_modified = false;
+ 
+   constants = {};
+ 
+@@ -162,7 +162,7 @@
+ // Syncs the shader constant buffers with xfmem
+ // TODO: A cleaner way to control the matrices without making a mess in the parameters field
+ void VertexShaderManager::SetConstants(std::span<const std::string> textures,
+-                                       XFStateManager& xf_state_manager)
++                                      XFStateManager& xf_state_manager, bool preserve_aspect)
+ {
+   if (constants.missing_color_hex != g_ActiveConfig.iMissingColorValue)
+   {
+@@ -412,12 +412,21 @@
+   }
+ 
+   if (xf_state_manager.DidProjectionChange() || g_freelook_camera.GetController()->IsDirty() ||
+-      !projection_actions.empty() || m_projection_graphics_mod_change)
++      preserve_aspect || !projection_actions.empty() || m_projection_modified)
+   {
+     xf_state_manager.ResetProjection();
+-    m_projection_graphics_mod_change = !projection_actions.empty();
++    m_projection_modified = preserve_aspect || !projection_actions.empty();
+ 
+     auto corrected_matrix = LoadProjectionMatrix();
++    if (preserve_aspect && xfmem.projection.type == ProjectionType::Orthographic)
++    {
++      for (size_t i = 0; i < 4; ++i)
++      {
++        corrected_matrix.data[i] *= g_ActiveConfig.fAspectRatioHackW;
++        corrected_matrix.data[4 + i] *= g_ActiveConfig.fAspectRatioHackH;
++      }
++      m_projection_matrix = corrected_matrix.data;
++    }
+ 
+     GraphicsModActionData::Projection projection{&corrected_matrix};
+     for (const auto& action : projection_actions)
+diff --git a/Source/Core/VideoCommon/VertexShaderManager.h b/Source/Core/VideoCommon/VertexShaderManager.h
+--- a/Source/Core/VideoCommon/VertexShaderManager.h
++++ b/Source/Core/VideoCommon/VertexShaderManager.h
+@@ -25,7 +25,8 @@
+ 
+   // constant management
+   void SetProjectionMatrix(XFStateManager& xf_state_manager);
+-  void SetConstants(std::span<const std::string> textures, XFStateManager& xf_state_manager);
++  void SetConstants(std::span<const std::string> textures, XFStateManager& xf_state_manager,
++                    bool preserve_aspect = false);
+ 
+   // data: 3 floats representing the X, Y and Z vertex model coordinates and the posmatrix index.
+   // out:  4 floats which will be initialized with the corresponding clip space coordinates
+@@ -81,7 +82,7 @@
+   alignas(16) std::array<float, 16> m_projection_matrix;
+ 
+   // track changes
+-  bool m_projection_graphics_mod_change = false;
++  bool m_projection_modified = false;
+ 
+   Common::Matrix44 LoadProjectionMatrix();
+ };

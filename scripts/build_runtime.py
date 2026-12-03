@@ -164,6 +164,7 @@ def main():
     apply_patch(source / 'vendor/dolphin', 'recompcore-cpu-resume-address.patch')
     apply_patch(source / 'vendor/dolphin', 'recompcore-windows-fst-rename-retry.patch')
     apply_patch(source / 'vendor/dolphin', 'recompcore-twin-snakes-xfb-compatibility.patch')
+    apply_patch(source / 'vendor/dolphin', 'recompcore-twin-snakes-codec-snapshot.patch')
     apply_patch(source / 'vendor/dolphin', 'recompcore-llvm-region-check.patch')
     apply_patch(source / 'vendor/dolphin/DolRecomp', 'dolrecomp-win64-llvm-returns.patch')
     apply_patch(source / 'vendor/dolphin/DolRecomp', 'dolrecomp-windows-reproducible-link.patch')
